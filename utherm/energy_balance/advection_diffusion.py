@@ -145,39 +145,193 @@ class AdvectionDiffusionAirTemp:
         k = torch.exp(-x * x / (2.0 * sigma_cells * sigma_cells))
         return (k / k.sum()), radius
 
-    def _advect(self, field: torch.Tensor, vel_row, vel_col, dt_sub: float) -> torch.Tensor:
-        """One semi-Lagrangian back-trace step (bilinear, replicate at edges)."""
-        # Departure point = current position − velocity·dt (in cells).
-        dep_row = self._grid_row - vel_row * dt_sub / self.dx
-        dep_col = self._grid_col - vel_col * dt_sub / self.dx
-        # Normalise to grid_sample's [-1, 1] (align_corners=True).
+    def _build_advect_grid(
+        self,
+        vel_row: torch.Tensor,
+        vel_col: torch.Tensor,
+        dt_sub: float,
+        valid_mask: torch.Tensor | None = None,
+        *,
+        _has_obstacles: bool | None = None,
+    ) -> torch.Tensor:
+        """Build normalised ``grid_sample`` back-trace coordinates.
+
+        When ``valid_mask`` contains obstacles (buildings), clips each
+        back-trajectory to the domain box and marches at <= 0.5 cell per step,
+        halting before any solid cell so long back-traces cannot tunnel across
+        thin (1-cell) building walls.
+        """
+        d_row = vel_row * dt_sub / self.dx
+        d_col = vel_col * dt_sub / self.dx
+        has_obstacles = (
+            _has_obstacles if _has_obstacles is not None
+            else (valid_mask is not None and not bool(valid_mask.all()))
+        )
+        if not has_obstacles:
+            dep_row = self._grid_row - d_row
+            dep_col = self._grid_col - d_col
+        else:
+            # Clip displacement to the domain bounds [0, R-1] x [0, C-1] so ray
+            # march length is bounded by max(rows, cols) even for large dt_sub.
+            s_row = torch.ones_like(d_row)
+            pos_r = d_row > 1e-6
+            neg_r = d_row < -1e-6
+            s_row = torch.where(pos_r, self._grid_row / d_row.clamp(min=1e-6), s_row)
+            s_row = torch.where(
+                neg_r, (self._grid_row - (self.rows - 1)) / d_row.clamp(max=-1e-6), s_row,
+            )
+            s_col = torch.ones_like(d_col)
+            pos_c = d_col > 1e-6
+            neg_c = d_col < -1e-6
+            s_col = torch.where(pos_c, self._grid_col / d_col.clamp(min=1e-6), s_col)
+            s_col = torch.where(
+                neg_c, (self._grid_col - (self.cols - 1)) / d_col.clamp(max=-1e-6), s_col,
+            )
+            s_clip = torch.minimum(torch.ones_like(d_row), torch.minimum(s_row, s_col)).clamp(0.0, 1.0)
+            d_row_c = d_row * s_clip
+            d_col_c = d_col * s_clip
+
+            max_cells = float(
+                torch.maximum(d_row_c.abs(), d_col_c.abs()).max().item()
+            )
+            # Step <= 0.5 cells per sample so no 1-cell wall can be skipped.
+            n_ray = max(2, int(math.ceil(2.0 * max_cells))) if max_cells > 1e-6 else 1
+            s_ok = torch.zeros_like(d_row_c)
+            blocked = ~valid_mask
+            last_row = self._grid_row.long()
+            last_col = self._grid_col.long()
+            for k in range(1, n_ray + 1):
+                s = k / n_ray
+                rr = torch.round(self._grid_row - s * d_row_c).long().clamp(0, self.rows - 1)
+                cc = torch.round(self._grid_col - s * d_col_c).long().clamp(0, self.cols - 1)
+                step_air = valid_mask[rr, cc]
+                diagonal = (rr != last_row) & (cc != last_col)
+                # A diagonal move is sealed only when both shared neighbours are solid;
+                # one open neighbour is a face-connected route past a building corner.
+                corner_open = valid_mask[last_row, cc] | valid_mask[rr, last_col]
+                blocked = blocked | ~step_air | (diagonal & ~corner_open)
+                last_row, last_col = rr, cc
+                s_ok = torch.where(blocked, s_ok, torch.full_like(s_ok, s))
+            dep_row = self._grid_row - s_ok * d_row_c
+            dep_col = self._grid_col - s_ok * d_col_c
+            # Bilinear sampling can also pull from a disconnected diagonal
+            # even when the trajectory itself stays in the original air cell.
+            near_row = dep_row.round().long().clamp(0, self.rows - 1)
+            near_col = dep_col.round().long().clamp(0, self.cols - 1)
+            far_row = (near_row + (dep_row - near_row).sign().long()).clamp(0, self.rows - 1)
+            far_col = (near_col + (dep_col - near_col).sign().long()).clamp(0, self.cols - 1)
+            disconnected = (
+                valid_mask[far_row, far_col]
+                & ~valid_mask[near_row, far_col]
+                & ~valid_mask[far_row, near_col]
+            )
+            dep_row = torch.where(disconnected, near_row.to(dep_row.dtype), dep_row)
+            dep_col = torch.where(disconnected, near_col.to(dep_col.dtype), dep_col)
         gx = 2.0 * dep_col / max(self.cols - 1, 1) - 1.0
         gy = 2.0 * dep_row / max(self.rows - 1, 1) - 1.0
-        grid = torch.stack((gx, gy), dim=-1).unsqueeze(0)  # (1, R, C, 2)
-        inp = field.unsqueeze(0).unsqueeze(0)              # (1, 1, R, C)
-        out = F.grid_sample(inp, grid, mode="bilinear",
-                            padding_mode="border", align_corners=True)
-        return out.squeeze(0).squeeze(0)
+        return torch.stack((gx, gy), dim=-1).unsqueeze(0)  # (1, R, C, 2)
 
-    def _diffuse(self, field: torch.Tensor, dt_sub: float) -> torch.Tensor:
-        """Approximate linear diffusion with a separable Gaussian blur.
+    def _advect(
+        self,
+        field: torch.Tensor,
+        vel_row,
+        vel_col,
+        dt_sub: float,
+        valid_mask: torch.Tensor | None = None,
+        *,
+        _grid: torch.Tensor | None = None,
+        _valid_f: torch.Tensor | None = None,
+        _has_obstacles: bool | None = None,
+    ) -> torch.Tensor:
+        """One semi-Lagrangian back-trace step (impermeable when valid_mask has obstacles)."""
+        has_obstacles = (
+            _has_obstacles if _has_obstacles is not None
+            else (valid_mask is not None and not bool(valid_mask.all()))
+        )
+        grid = _grid if _grid is not None else self._build_advect_grid(
+            vel_row, vel_col, dt_sub, valid_mask if has_obstacles else None,
+            _has_obstacles=has_obstacles,
+        )
+        if not has_obstacles:
+            inp = field.unsqueeze(0).unsqueeze(0)          # (1, 1, R, C)
+            out = F.grid_sample(inp, grid, mode="bilinear",
+                                padding_mode="border", align_corners=True)
+            return out.squeeze(0).squeeze(0)
 
-        The Green's function of ∂T/∂t = K∇²T is convolution with a Gaussian of standard
-        deviation σ = sqrt(2·K·dt_sub). The finite kernel and replicated edge values
-        approximate that convolution without an explicit-Laplacian CFL limit.
+        vf = _valid_f if _valid_f is not None else valid_mask.float()
+        inp = torch.stack((field * vf, vf), dim=0).unsqueeze(0)  # (1, 2, R, C)
+        sampled = F.grid_sample(inp, grid, mode="bilinear",
+                                padding_mode="border", align_corners=True).squeeze(0)
+        num, den = sampled[0], sampled[1]
+        out = torch.where(valid_mask & (den > 1e-6), num / den.clamp(min=1e-6), field)
+        return out
+
+    def _build_masked_diffusion_coefficients(
+        self, alpha: float, valid_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, int, int]:
+        """Cache two face coefficients per cell for bounded-memory zero-flux diffusion."""
+        n_passes = max(1, int(math.ceil(alpha / 4.5)))
+        alpha_pass = alpha / n_passes
+        n_axis_steps = max(1, int(math.ceil(alpha_pass / 0.45)))
+        a = alpha_pass / n_axis_steps
+        cx = (valid_mask[:, 1:] & valid_mask[:, :-1]).float().mul_(a)
+        cy = (valid_mask[1:, :] & valid_mask[:-1, :]).float().mul_(a)
+        return cx, cy, n_axis_steps, n_passes
+
+    def _diffuse(
+        self,
+        field: torch.Tensor,
+        dt_sub: float,
+        valid_mask: torch.Tensor | None = None,
+        *,
+        _has_obstacles: bool | None = None,
+        _masked_coefficients: tuple[torch.Tensor, torch.Tensor, int, int] | None = None,
+    ) -> torch.Tensor:
+        """Horizontal diffusion step.
+
+        On open domains (no building obstacles), uses a fast separable Gaussian
+        blur approximating the Green's function of ∂T/∂t = K∇²T. When buildings
+        are present, applies separable 1D zero-flux finite-volume steps
+        over air-to-air faces so heat cannot leak across solid building walls.
         """
         if self.K <= 0.0:
             return field
-        sigma_cells = math.sqrt(2.0 * self.K * dt_sub) / self.dx
-        if sigma_cells < 0.15:  # sub-pixel: negligible, skip
+
+        has_obstacles = (
+            _has_obstacles if _has_obstacles is not None
+            else (valid_mask is not None and not bool(valid_mask.all()))
+        )
+        if not has_obstacles:
+            sigma_cells = math.sqrt(2.0 * self.K * dt_sub) / self.dx
+            if sigma_cells < 0.15:  # sub-pixel: negligible, skip
+                return field
+            kern, r = self._gaussian_kernel(sigma_cells)
+            inp = field.unsqueeze(0).unsqueeze(0)
+            inp = F.pad(inp, (r, r, 0, 0), mode="replicate")
+            inp = F.conv2d(inp, kern.view(1, 1, 1, -1))
+            inp = F.pad(inp, (0, 0, r, r), mode="replicate")
+            inp = F.conv2d(inp, kern.view(1, 1, -1, 1))
+            return inp.squeeze(0).squeeze(0)
+
+        alpha = self.K * dt_sub / (self.dx * self.dx)
+        if alpha < 1e-6:
             return field
-        kern, r = self._gaussian_kernel(sigma_cells)
-        inp = field.unsqueeze(0).unsqueeze(0)
-        inp = F.pad(inp, (r, r, 0, 0), mode="replicate")
-        inp = F.conv2d(inp, kern.view(1, 1, 1, -1))
-        inp = F.pad(inp, (0, 0, r, r), mode="replicate")
-        inp = F.conv2d(inp, kern.view(1, 1, -1, 1))
-        return inp.squeeze(0).squeeze(0)
+
+        if _masked_coefficients is None:
+            _masked_coefficients = self._build_masked_diffusion_coefficients(alpha, valid_mask)
+        cx, cy, n_axis_steps, n_passes = _masked_coefficients
+
+        T = field.clone()
+        for _ in range(n_passes):
+            for _ in range(n_axis_steps):
+                flux_x = (T[:, 1:] - T[:, :-1]).mul_(cx)
+                T[:, :-1].add_(flux_x)
+                T[:, 1:].sub_(flux_x)
+            for _ in range(n_axis_steps):
+                flux_y = (T[1:, :] - T[:-1, :]).mul_(cy)
+                T[:-1, :].add_(flux_y)
+                T[1:, :].sub_(flux_y)
+        return T
 
     def step(
         self,
@@ -196,8 +350,9 @@ class AdvectionDiffusionAirTemp:
         if self.T is None:
             self.reset(ta_k)
 
-        # Zero velocity at building cells. Bilinear back-tracing and Gaussian
-        # diffusion do not implement exact impermeable obstacle boundaries.
+        has_obstacles = not bool(valid_mask.all())
+
+        # Zero velocity on building cells.
         vr = torch.where(valid_mask, vel_row, torch.zeros_like(vel_row))
         vc = torch.where(valid_mask, vel_col, torch.zeros_like(vel_col))
         vr = torch.nan_to_num(vr, nan=0.0)
@@ -207,17 +362,41 @@ class AdvectionDiffusionAirTemp:
         n = self._n_substeps(max_speed)
         dt_sub = self.dt / n
 
-        # Sanitise source inputs on invalid pixels so they never inject NaNs.
+        # Sanitise source inputs and disable relaxation on building cells so
+        # solid obstacles never act as free-stream Ta sinks.
         tsfc = torch.nan_to_num(tsfc_pix, nan=ta_k)
         httc = torch.nan_to_num(httc_pix, nan=0.0).clamp(0.0, 500.0)
         vent = torch.nan_to_num(vent_cond, nan=0.0).clamp(0.0, 500.0)
+        if has_obstacles:
+            httc = torch.where(valid_mask, httc, torch.zeros_like(httc))
+            vent = torch.where(valid_mask, vent, torch.zeros_like(vent))
         a = dt_sub / (self.rho_cp * self.h)
+
+        # Pre-compute constant transport geometry once for all sub-steps so the
+        # inner loop executes with zero host-device synchronisations.
+        adv_grid = self._build_advect_grid(
+            vr, vc, dt_sub, valid_mask if has_obstacles else None,
+            _has_obstacles=has_obstacles,
+        )
+        valid_f = valid_mask.float() if has_obstacles else None
+        masked_coefficients = None
+        if has_obstacles and self.K > 0.0:
+            alpha = self.K * dt_sub / (self.dx * self.dx)
+            if alpha >= 1e-6:
+                masked_coefficients = self._build_masked_diffusion_coefficients(alpha, valid_mask)
 
         T = self.T
         lo, hi = ta_k - self.clamp_delta, ta_k + self.clamp_delta
         for _ in range(n):
-            T = self._advect(T, vr, vc, dt_sub)
-            T = self._diffuse(T, dt_sub)
+            T = self._advect(
+                T, vr, vc, dt_sub, valid_mask if has_obstacles else None,
+                _grid=adv_grid, _valid_f=valid_f, _has_obstacles=has_obstacles,
+            )
+            T = self._diffuse(
+                T, dt_sub, valid_mask if has_obstacles else None,
+                _has_obstacles=has_obstacles,
+                _masked_coefficients=masked_coefficients,
+            )
             # Implicit source relaxation toward conductance-weighted (Tsfc, Ta).
             T = (T + a * (httc * tsfc + vent * ta_k)) / (1.0 + a * (httc + vent))
             # Inflow boundary: outermost ring carries the free-stream.
@@ -227,6 +406,8 @@ class AdvectionDiffusionAirTemp:
             T[:, -1] = ta_k
             T = T.clamp(lo, hi)
 
+        if has_obstacles:
+            T = torch.where(valid_mask, T, torch.full_like(T, float(ta_k)))
         self.T = T
         out = torch.where(valid_mask, T, torch.full_like(T, float("nan")))
         return out
