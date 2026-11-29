@@ -381,6 +381,34 @@ def test_output_nodata_metadata_preserves_masked_statistics(completed_run):
         assert np.isfinite(masked.mean())
 
 
+@pytest.mark.parametrize("use_wind_field,expected", [(True, None), (False, 10.0)])
+def test_wind_height_correction_is_applied_once(tmp_path, monkeypatch, use_wind_field, expected):
+    """The wind field already returns pedestrian wind; otherwise the energy balance corrects it."""
+    from utherm.eb_bridge import EBBridge
+
+    class BridgeInitialized(Exception):
+        pass
+
+    bridge_init = EBBridge.__init__
+
+    def check_bridge(self, *args, **kwargs):
+        bridge_init(self, *args, **kwargs)
+        assert kwargs["z_wind"] == expected
+        assert (self._wind_ratio < 1.0) == (expected is not None)
+        raise BridgeInitialized
+
+    monkeypatch.setattr(EBBridge, "__init__", check_bridge)
+    _build_scene(str(tmp_path))
+    _write_peak_met(str(tmp_path / "met.txt"))
+    with pytest.raises(BridgeInitialized):
+        thermal_comfort(
+            base_path=tmp_path, selected_date_str=DATE,
+            own_met_file=str(tmp_path / "met.txt"), trees_filename="CDSM.tif",
+            landcover_filename="landcover.tif", tile_size=256, overlap=20,
+            use_energy_balance=True, use_wind_field=use_wind_field, z_wind=10.0,
+        )
+
+
 def test_advective_public_path_exports_complete_georeferenced_diagnostics(tmp_path):
     """Exercise wind, transported air, roof/canopy fluxes, and all legacy exports."""
     _build_scene(str(tmp_path))
