@@ -252,3 +252,50 @@ def test_canopy_optics_land_on_the_model_device(device):
     combined = svfveg - (1.0 - svfveg) * (1.0 - diffuse)
     assert combined.device.type == torch.device(device).type
     assert torch.isfinite(combined).all()
+
+
+def test_spatial_2d_wind_speed_matches_pixelwise_scalar_solves(device):
+    """Both big-leaf and two-leaf canopy solvers must preserve 2D wind fields."""
+    import torch
+    from utherm.energy_balance.canopy import (
+        CanopyProperties,
+        solve_canopy_eb,
+        solve_canopy_eb_two_leaf,
+    )
+
+    shape = (4, 4)
+    kdown = torch.full(shape, 700.0, device=device)
+    ldown = torch.full(shape, 380.0, device=device)
+    lai = torch.full(shape, 3.0, device=device)
+    veg_mask = torch.ones(shape, dtype=torch.bool, device=device)
+    props = CanopyProperties()
+    ws_2d = torch.full(shape, 0.5, device=device)
+    ws_2d[:, 2:] = 5.0
+
+    # Big-leaf solver
+    out_2d = solve_canopy_eb(kdown, ldown, 25.0, ws_2d, 15.8, 101.325, veg_mask, lai, props, None, device)
+    out_lo = solve_canopy_eb(kdown, ldown, 25.0, 0.5, 15.8, 101.325, veg_mask, lai, props, None, device)
+    out_hi = solve_canopy_eb(kdown, ldown, 25.0, 5.0, 15.8, 101.325, veg_mask, lai, props, None, device)
+    torch.testing.assert_close(out_2d["t_leaf"][:, :2], out_lo["t_leaf"][:, :2], atol=1e-4, rtol=1e-5)
+    torch.testing.assert_close(out_2d["t_leaf"][:, 2:], out_hi["t_leaf"][:, 2:], atol=1e-4, rtol=1e-5)
+    assert (out_2d["t_leaf"][:, :2] > out_2d["t_leaf"][:, 2:]).all()
+
+    # Two-leaf solver
+    rad_i = torch.full(shape, 560.0, device=device)
+    rad_d = torch.full(shape, 140.0, device=device)
+    tl_2d = solve_canopy_eb_two_leaf(rad_i, rad_d, ldown, 25.0, ws_2d, 15.8, 101.325, 60.0, veg_mask, lai, props, None, device)
+    tl_lo = solve_canopy_eb_two_leaf(rad_i, rad_d, ldown, 25.0, 0.5, 15.8, 101.325, 60.0, veg_mask, lai, props, None, device)
+    tl_hi = solve_canopy_eb_two_leaf(rad_i, rad_d, ldown, 25.0, 5.0, 15.8, 101.325, 60.0, veg_mask, lai, props, None, device)
+    torch.testing.assert_close(tl_2d["t_leaf"][:, :2], tl_lo["t_leaf"][:, :2], atol=1e-4, rtol=1e-5)
+    torch.testing.assert_close(tl_2d["t_leaf"][:, 2:], tl_hi["t_leaf"][:, 2:], atol=1e-4, rtol=1e-5)
+    assert (tl_2d["t_leaf"][:, :2] > tl_2d["t_leaf"][:, 2:]).all()
+
+    # Invalid 2D wind inputs must be rejected
+    with pytest.raises(ValueError, match="ws"):
+        solve_canopy_eb(kdown, ldown, 25.0, torch.full((2, 2), 1.0, device=device), 15.8, 101.325, veg_mask, lai, props, None, device)
+    with pytest.raises(ValueError, match="ws"):
+        solve_canopy_eb(kdown, ldown, 25.0, torch.full(shape, -0.5, device=device), 15.8, 101.325, veg_mask, lai, props, None, device)
+    bad_ws = torch.full(shape, 1.0, device=device)
+    bad_ws[0, 0] = float("nan")
+    with pytest.raises(ValueError, match="ws"):
+        solve_canopy_eb(kdown, ldown, 25.0, bad_ws, 15.8, 101.325, veg_mask, lai, props, None, device)

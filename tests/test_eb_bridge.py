@@ -195,3 +195,56 @@ class TestBridgeStatePersistence:
         tsfc_step2 = bridge.prev_tsfc
         assert not torch.equal(tsfc_step1, tsfc_step2)
         assert bridge.prev_layer_temps is not None
+
+
+class TestSpatialWindAndWiring:
+
+    def test_compute_canopy_eb_preserves_2d_wind(self, device):
+        """EBBridge.compute_canopy_eb must keep per-pixel wind instead of collapsing to mean."""
+        from utherm.energy_balance.canopy import CanopyProperties
+
+        buildings = torch.ones(ROWS, COLS, dtype=torch.float32, device=device)
+        alb = torch.full((ROWS, COLS), 0.12, dtype=torch.float32, device=device)
+        emis = torch.full((ROWS, COLS), 0.95, dtype=torch.float32, device=device)
+        svf = torch.ones(ROWS, COLS, dtype=torch.float32, device=device)
+        canopy_mask = torch.ones(ROWS, COLS, dtype=torch.bool, device=device)
+        lai = torch.full((ROWS, COLS), 3.0, dtype=torch.float32, device=device)
+
+        eb = EBBridge(
+            ground_material=MaterialProperties.asphalt(),
+            buildings=buildings, alb_grid=alb, emis_grid=emis,
+            svf=svf, svfveg=svf, svfaveg=svf,
+            z_wind=None,
+            canopy_properties=CanopyProperties(),
+            canopy_mask=canopy_mask,
+            lai_grid=lai,
+            device=device,
+        )
+        kdown = torch.full((ROWS, COLS), 700.0, device=device)
+        ws_2d = torch.full((ROWS, COLS), 0.5, device=device)
+        ws_2d[:, COLS // 2:] = 5.0
+        eb.compute_canopy_eb(kdown, Ta=25.0, ws=ws_2d, RH=50.0, P=101.325, altitude_deg=60.0)
+        t_leaf = eb.last_t_leaf
+        assert t_leaf is not None
+        assert (t_leaf[:, :COLS // 2] > t_leaf[:, COLS // 2:] + 0.2).all()
+
+    def test_z_wind_none_does_not_rescale_pedestrian_wind(self, device):
+        """When z_wind=None (diagnostic wind field active), _correct_wind is identity."""
+        buildings = torch.ones(ROWS, COLS, dtype=torch.float32, device=device)
+        alb = torch.full((ROWS, COLS), 0.12, dtype=torch.float32, device=device)
+        emis = torch.full((ROWS, COLS), 0.95, dtype=torch.float32, device=device)
+        svf = torch.ones(ROWS, COLS, dtype=torch.float32, device=device)
+
+        eb_ped = EBBridge(
+            ground_material=MaterialProperties.asphalt(),
+            buildings=buildings, alb_grid=alb, emis_grid=emis,
+            svf=svf, svfveg=svf, svfaveg=svf, z_wind=None, device=device,
+        )
+        eb_10m = EBBridge(
+            ground_material=MaterialProperties.asphalt(),
+            buildings=buildings, alb_grid=alb, emis_grid=emis,
+            svf=svf, svfveg=svf, svfaveg=svf, z_wind=10.0, device=device,
+        )
+        ws_2d = torch.full((ROWS, COLS), 3.0, device=device)
+        torch.testing.assert_close(eb_ped._correct_wind(ws_2d), ws_2d)
+        assert (eb_10m._correct_wind(ws_2d) < ws_2d).all()

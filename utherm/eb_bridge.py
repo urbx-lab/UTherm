@@ -241,14 +241,11 @@ class EBBridge:
             return None
 
         Ta_f = self._to_float(Ta)
-        # ws can be scalar or 2D tensor; canopy EB uses a scalar representative value
+        # Preserve per-pixel spatial wind when a 2D field is supplied.
         if isinstance(ws, torch.Tensor) and ws.dim() >= 2:
-            # Use mean wind over canopy pixels for canopy EB
-            if self.canopy_mask.any():
-                ws_f = float(ws[self.canopy_mask].mean().item())
-            else:
-                ws_f = float(ws.mean().item())
-            ws_f = self._correct_wind(ws_f)
+            ws_f = self._correct_wind(
+                torch.nan_to_num(ws.to(device=self.device, dtype=torch.float32), nan=0.0).clamp(min=0.0)
+            )
         else:
             ws_f = self._correct_wind(self._to_float(ws))
         RH_f = self._to_float(RH)
