@@ -743,7 +743,7 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
         wind_cfg = WindFieldConfig()
         if z_wind is not None:
             wind_cfg.z_wind = z_wind
-        wind_model = WindFieldModel(a, temp2, temp1, wind_cfg, device)
+        wind_model = WindFieldModel(a, temp2, temp1, wind_cfg, device, scale=scale)
         print(f"[Wind] Diagnostic wind field enabled "
               f"({int(wind_model.building_mask.sum().item())} building pixels, "
               f"{int(wind_model.veg_mask.sum().item())} vegetation pixels)")

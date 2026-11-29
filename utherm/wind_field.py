@@ -149,8 +149,11 @@ class WindFieldModel:
         vegdsm: torch.Tensor,          # (R, C) tree canopy height (0=no tree)
         config: WindFieldConfig,
         device: torch.device,
+        scale: float = 1.0,            # Pixels per metre (dx = 1/scale)
     ):
         config.validate()
+        if isinstance(scale, bool) or not math.isfinite(float(scale)) or float(scale) <= 0.0:
+            raise ValueError("scale must be a finite positive number")
         shapes = {
             "building_dsm": tuple(building_dsm.shape),
             "dem": tuple(dem.shape),
@@ -163,6 +166,8 @@ class WindFieldModel:
         self.config = config
         self.device = device
         self.rows, self.cols = building_dsm.shape
+        self.scale = float(scale)
+        self.dx = 1.0 / self.scale
 
         # Power-law exponent: p = 0.12*z0 + 0.18 (Matzarakis et al. 2009)
         self._power_exp = 0.12 * config.z0_open + 0.18
@@ -308,17 +313,18 @@ class WindFieldModel:
         cos_wd = math.cos(wind_dir_rad)
         sin_wd = math.sin(wind_dir_rad)
 
+        px_size = self.dx
         for bld in self._building_list:
             r0, r1, c0, c1 = bld['bbox']
-            dy = r1 - r0 + 1
-            dx = c1 - c0 + 1
+            dy = (r1 - r0 + 1) * px_size
+            dx = (c1 - c0 + 1) * px_size
             ar = bld['area_ratio']
 
-            # Along-wind (L) and cross-wind (W), scaled by area ratio
+            # Along-wind (L) and cross-wind (W) in metres, scaled by area ratio
             L_raw = abs(dy * cos_wd) + abs(dx * sin_wd)
             W_raw = abs(dy * sin_wd) + abs(dx * cos_wd)
-            bld['L_eff'] = max(L_raw * ar, 1.0)
-            bld['W_eff'] = max(W_raw * ar, 1.0)
+            bld['L_eff'] = max(L_raw * ar, px_size)
+            bld['W_eff'] = max(W_raw * ar, px_size)
 
             H = bld['height']
             W = bld['W_eff']
@@ -413,10 +419,16 @@ class WindFieldModel:
         # Mass conservation: 3D Poisson solver (modifies u3d, v3d, w3d in-place)
         u3d, v3d, w3d = self._solve_3d_poisson(u3d, v3d, w3d)
 
-        # Extract z=1.5m and free 3D arrays
-        u_ped = u3d[PED_LEVEL].clone()
-        v_ped = v3d[PED_LEVEL].clone()
-        del u3d, v3d, w3d
+        # Average staggered MAC faces to cell centres at z=1.5m and free 3D arrays
+        u_st = u3d[PED_LEVEL]
+        v_st = v3d[PED_LEVEL]
+        u_ped = u_st.clone()
+        v_ped = v_st.clone()
+        if C > 1:
+            u_ped[:, :-1] = 0.5 * (u_st[:, :-1] + u_st[:, 1:])
+        if R > 1:
+            v_ped[:-1, :] = 0.5 * (v_st[:-1, :] + v_st[1:, :])
+        del u3d, v3d, w3d, u_st, v_st
         speed = torch.sqrt(u_ped ** 2 + v_ped ** 2)
         direction = torch.atan2(-u_ped, -v_ped) * (180.0 / math.pi) % 360.0
 
@@ -475,9 +487,9 @@ class WindFieldModel:
 
             bld_mask = self._labeled == bld['id']
 
-            # Signed distances relative to building centroid
-            d_along = (row_coords - cy) * dr_dir + (col_coords - cx) * dc_dir
-            d_cross = (row_coords - cy) * (-dc_dir) + (col_coords - cx) * dr_dir
+            # Signed distances relative to building centroid (metres)
+            d_along = ((row_coords - cy) * dr_dir + (col_coords - cx) * dc_dir) * self.dx
+            d_cross = ((row_coords - cy) * (-dc_dir) + (col_coords - cx) * dr_dir) * self.dx
             d_cross_abs = torch.abs(d_cross)
 
             # Distances from building faces
@@ -645,12 +657,15 @@ class WindFieldModel:
         u_dir: float, v_dir: float,
         dr_dir: float, dc_dir: float,
     ):
-        """Detect canyons between building pairs and apply helical flow.
+        """Detect canyons between building pairs and apply wind-aligned helical flow.
 
-        URock canyon formulas (from InitWindField.py):
-            U = sin(2*(theta-pi/2)) * parabolic * asymmetry * aspect_corr
-            V = (1 - cos(theta-pi/2)^2 * parabolic) * asymmetry * aspect_corr
-            W = -|0.5*(1-y_rel/(0.5*D0))| * (1-(D0-y_rel)/(0.5*D0)) * asymmetry * aspect_corr
+        Along-canyon channeling scales with the signed wind projection (dot) so
+        parallel flow follows the ambient direction, perpendicular flow has zero
+        spurious along-canyon jet, and 180-degree rotations reverse cleanly.
+        Cross-canyon flow uses a height-dependent helical return profile
+        (-cross_mag * cos(pi * z / Hc) * parabolic, reversing near street level
+        and aligning with ambient flow near roof level) paired with vertical
+        updraft/downdraft (W) anchored to the upwind/downwind canyon walls.
         """
         cfg = self.config
         R, C = self.rows, self.cols
@@ -662,6 +677,7 @@ class WindFieldModel:
         max_gap = max(b['height'] for b in self._building_list) * cfg.canyon_ratio
         z_wind = cfg.z_wind
         p = self._power_exp
+        px_size = self.dx
 
         row_coords = torch.arange(R, dtype=torch.float32, device=dev).unsqueeze(1).expand(R, C)
         col_coords = torch.arange(C, dtype=torch.float32, device=dev).unsqueeze(0).expand(R, C)
@@ -676,15 +692,16 @@ class WindFieldModel:
 
                 row_gap = max(0, max(ra0, rb0) - min(ra1, rb1))
                 col_gap = max(0, max(ca0, cb0) - min(ca1, cb1))
-                gap = math.sqrt(row_gap ** 2 + col_gap ** 2)
+                gap_px = math.sqrt(row_gap ** 2 + col_gap ** 2)
+                gap_m = gap_px * px_size
 
-                if gap > max_gap or gap < 1:
+                if gap_m > max_gap or gap_px < 1:
                     continue
 
                 Ha, Hb = bld_a['height'], bld_b['height']
                 Hc = min(Ha, Hb)  # canyon height = shorter building
                 mean_h = (Ha + Hb) / 2.0
-                if gap >= cfg.canyon_ratio * mean_h:
+                if gap_m >= cfg.canyon_ratio * mean_h:
                     continue
 
                 # Determine gap region
@@ -699,12 +716,22 @@ class WindFieldModel:
                     c_lo, c_hi = col_overlap[0], col_overlap[1] + 1
                     # Canyon axis is along columns (E-W)
                     canyon_dr, canyon_dc = 0.0, 1.0
+                    is_ew_canyon = True
+                    if ra1 < rb0:
+                        H_lo, H_hi = Ha, Hb  # lo = North, hi = South
+                    else:
+                        H_lo, H_hi = Hb, Ha
                 elif col_gap > 0 and row_overlap[0] <= row_overlap[1]:
                     r_lo, r_hi = row_overlap[0], row_overlap[1] + 1
                     c_lo = min(ca1, cb1) + 1
                     c_hi = max(ca0, cb0)
                     # Canyon axis is along rows (N-S)
                     canyon_dr, canyon_dc = 1.0, 0.0
+                    is_ew_canyon = False
+                    if ca1 < cb0:
+                        H_lo, H_hi = Ha, Hb  # lo = West, hi = East
+                    else:
+                        H_lo, H_hi = Hb, Ha
                 else:
                     continue
 
@@ -713,20 +740,60 @@ class WindFieldModel:
                 if r_lo >= r_hi or c_lo >= c_hi:
                     continue
 
-                D0_S = float(gap)  # canyon width
-                deltaH = Hb - Ha   # height difference (positive = B taller)
+                # Street width in metres across the open cells
+                D0_S = max(((r_hi - r_lo) if is_ew_canyon else (c_hi - c_lo)) * px_size, px_size)
 
-                # Theta: angle between wind direction and canyon axis
-                # Canyon axis in world coords: (canyon_dc, -canyon_dr) for eastward, northward
-                dot = u_dir * canyon_dc + v_dir * (-canyon_dr)
-                theta = math.acos(max(-1.0, min(1.0, dot)))
+                # Signed projection of ambient wind onto canyon axis (world east, north)
+                # Canyon axis in world coords: (canyon_dc, -canyon_dr)
+                dot = max(-1.0, min(1.0, u_dir * canyon_dc + v_dir * (-canyon_dr)))
+                cross_mag = math.sqrt(max(1.0 - dot * dot, 0.0))
 
-                # Asymmetry correction for unequal building heights
+                # Anchor upwind/downwind walls to actual cross-wind flow direction
+                if is_ew_canyon:
+                    if dr_dir >= 0.0:
+                        # Cross-wind flows North -> South (lo -> hi)
+                        cross_r, cross_c = 1.0, 0.0
+                        H_upwind, H_downwind = H_lo, H_hi
+                        y_from_lo = True
+                    else:
+                        # Cross-wind flows South -> North (hi -> lo)
+                        cross_r, cross_c = -1.0, 0.0
+                        H_upwind, H_downwind = H_hi, H_lo
+                        y_from_lo = False
+                else:
+                    if dc_dir >= 0.0:
+                        # Cross-wind flows West -> East (lo -> hi)
+                        cross_r, cross_c = 0.0, 1.0
+                        H_upwind, H_downwind = H_lo, H_hi
+                        y_from_lo = True
+                    else:
+                        # Cross-wind flows East -> West (hi -> lo)
+                        cross_r, cross_c = 0.0, -1.0
+                        H_upwind, H_downwind = H_hi, H_lo
+                        y_from_lo = False
+
+                # Step-up/step-down asymmetry scales smoothly to 0 for parallel wind
+                deltaH = cross_mag * (H_downwind - H_upwind)
                 asym = 1.0 + (0.6 * deltaH) / (Hc + abs(0.6 * deltaH)) if Hc > 0 else 1.0
 
                 # Aspect ratio correction: canyon too wide → less helical
                 aspect_sq = D0_S ** 2 / max(Hc ** 2, 1.0)
                 aspect_corr = aspect_sq / (1.0 + aspect_sq)
+
+                sub_rows = row_coords[r_lo:r_hi, c_lo:c_hi]
+                sub_cols = col_coords[r_lo:r_hi, c_lo:c_hi]
+                if is_ew_canyon:
+                    y_wall = ((sub_rows - r_lo + 0.5) if y_from_lo else (r_hi - sub_rows - 0.5)) * px_size
+                else:
+                    y_wall = ((sub_cols - c_lo + 0.5) if y_from_lo else (c_hi - sub_cols - 0.5)) * px_size
+                y_rel = (y_wall / D0_S).clamp(0.0, 1.0)
+
+                # Parabolic profile across canyon (0.5 at walls, 1.0 at centre)
+                parabolic = 0.5 + y_rel * (1.0 - y_rel) / 0.5
+                w_profile = (
+                    -torch.abs(0.5 * (1.0 - y_rel / 0.5))
+                    * (1.0 - (1.0 - y_rel) / 0.5)
+                )
 
                 for k in range(NZ):
                     z = max(Z_LEVELS[k], 0.01)
@@ -740,43 +807,22 @@ class WindFieldModel:
                     if not region_slice.any():
                         continue
 
-                    # y_rel: position across canyon (0 at one wall, D0_S at other)
-                    # Use cross-canyon coordinate
-                    sub_rows = row_coords[r_lo:r_hi, c_lo:c_hi]
-                    sub_cols = col_coords[r_lo:r_hi, c_lo:c_hi]
-                    if canyon_dr != 0:
-                        y_wall = sub_cols - c_lo
-                    else:
-                        y_wall = sub_rows - r_lo
-                    y_rel = y_wall / max(D0_S, 1.0)
-                    y_rel = y_rel.clamp(0.0, 1.0)
-
-                    # Parabolic profile across canyon
-                    parabolic = 0.5 + y_rel * (1.0 - y_rel) / 0.5
-
                     speed_at_z = ws_ref * (z / z_wind) ** p
 
-                    # URock U (cross-canyon): sin(2*(theta-pi/2)) * parabolic * corrections
+                    # Along-canyon channeling: follows ambient projection (dot),
+                    # vanishes cleanly for perpendicular wind, reverses under 180° rotation.
+                    V_canyon = (
+                        dot * (1.0 - (1.0 - dot * dot) * parabolic)
+                        * asym * aspect_corr
+                    )
+                    # Cross-canyon helical return/forward flow: driven by cross-wind component,
+                    # reverses near street level (z < Hc/2) and aligns with ambient near roof.
                     U_canyon = (
-                        math.sin(2.0 * (theta - math.pi / 2.0))
+                        -cross_mag * math.cos(math.pi * z / Hc)
                         * parabolic * asym * aspect_corr
                     )
-                    # URock V (along-canyon): (1 - cos^2(theta-pi/2) * parabolic) * corrections
-                    V_canyon = (
-                        (1.0 - (math.cos(theta - math.pi / 2.0) ** 2) * parabolic)
-                        * asym * aspect_corr
-                    )
-                    # URock W (vertical): vortex component
-                    W_canyon = (
-                        -torch.abs(0.5 * (1.0 - y_rel / 0.5))
-                        * (1.0 - (1.0 - y_rel) / 0.5)
-                        * asym * aspect_corr
-                    )
-
-                    # Decompose U (cross-canyon) and V (along-canyon) into raster coords
-                    # Along-canyon unit vector in raster: (canyon_dr, canyon_dc)
-                    # Cross-canyon unit vector in raster: perpendicular
-                    cross_r, cross_c = -canyon_dc, canyon_dr
+                    # Vertical vortex: rising at upwind wall (y_rel=0), sinking at downwind (y_rel=1).
+                    W_canyon = cross_mag * w_profile * asym * aspect_corr
 
                     u_east = speed_at_z * (V_canyon * canyon_dc + U_canyon * cross_c)
                     v_north = speed_at_z * (V_canyon * (-canyon_dr) + U_canyon * (-cross_r))
@@ -798,9 +844,11 @@ class WindFieldModel:
 
         Following URock / QUIC-URB (Pardyjak & Brown 2003):
         - Forward differences for divergence
-        - Neumann BC at building surfaces (air mask zeroes building neighbors)
+        - Neumann BC at the ground and building surfaces (zero flux through solid faces)
+        - Non-uniform vertical weights matching exact discrete vertical divergence
         - Red-Black ordering for GPU-parallel convergence
-        - Velocity correction: u += 0.5 * (lam[i+1] - lam[i]) / dx
+        - Velocity correction masked to air-to-air faces:
+          u += 0.5 * face_x * (lam[i] - lam[i-1]) / dx
 
         Performance: uses element-wise float masks and in-place ops instead
         of masked scatter indexing.  All per-iteration temporaries are
@@ -812,16 +860,24 @@ class WindFieldModel:
         bld3d = self._building_3d
         air = (~bld3d).float()  # 1.0 = air, 0.0 = building
 
-        dx = 1.0
-        dy = 1.0
+        dx = self.dx
+        dy = self.dx
 
-        # Variable dz per level
+        # Variable dz per level: dz_levels[k] = Z[k+1] - Z[k]
         dz_levels = []
         for k in range(NZ_l - 1):
-            dz_levels.append(Z_LEVELS[k + 1] - Z_LEVELS[k])
+            dz_levels.append(max(Z_LEVELS[k + 1] - Z_LEVELS[k], 0.1))
         dz_levels.append(dz_levels[-1])
-        dz_t = torch.tensor(dz_levels, dtype=torch.float32, device=dev)
-        B_bc = ((dx ** 2) / dz_t.clamp(min=0.1) ** 2).view(NZ_l, 1, 1)
+        dz_up = torch.tensor(dz_levels, dtype=torch.float32, device=dev)
+        dz_dn = torch.cat([dz_up[:1], dz_up[:-1]])
+        # Exact asymmetric vertical stencil weights matching forward-diff div(w_new):
+        #   w_new[k+1] uses dz_up[k], w_new[k] uses dz_up[k-1] = dz_dn[k],
+        #   so (w_new[k+1] - w_new[k]) / dz_up[k] produces:
+        #     + 0.5 * (lam[k+1] - lam[k]) / (dz_up[k] * dz_up[k])
+        #     - 0.5 * (lam[k] - lam[k-1]) / (dz_up[k] * dz_dn[k]).
+        # Multiplying the equation by 2 * dx^2 keeps horizontal weights at 1.0.
+        B_zp = ((dx ** 2) / (dz_up * dz_up)).view(NZ_l, 1, 1)
+        B_zm = ((dx ** 2) / (dz_up * dz_dn)).view(NZ_l, 1, 1)
 
         # Compute SOR omega (spectral radius estimate)
         nx, ny = C, R
@@ -831,49 +887,56 @@ class WindFieldModel:
         if omega < 1.0 or omega > 2.0:
             omega = 1.78
 
-        # Forward-difference divergence. The SOR update below solves
-        # Laplacian(lambda) = -rhs, while velocity is corrected by
-        # +0.5*grad(lambda), so rhs must be +2*divergence.
+        # Air-to-air staggered face masks: zero at every solid-fluid face and inside solids.
+        face_x = air[:, :, 1:] * air[:, :, :-1]
+        face_y = air[:, 1:, :] * air[:, :-1, :]
+        face_z = air[1:] * air[:-1]
+
+        # Enforce no-penetration on all solid faces and building interiors before
+        # computing divergence so no solid-wall normal flux survives projection.
+        u[bld3d] = 0.0
+        v[bld3d] = 0.0
+        w[bld3d] = 0.0
+        u[:, :, 1:] *= face_x
+        v[:, 1:, :] *= face_y
+        w[1:] *= face_z
+        w[0] = 0.0  # the lowest face is the ground surface
+
+        # Forward-difference divergence scaled by 2 * dx^2.
+        # Solving L_masked(lambda) = -rhs with velocity correction +0.5*face*grad(lambda)
+        # drives the discrete divergence to zero on all interior air cells.
         rhs = torch.zeros_like(u)
         rhs[:, :, :-1] += (u[:, :, 1:] - u[:, :, :-1]) / dx
         # v is northward, while raster row indices increase southward.
         rhs[:, :-1, :] -= (v[:, 1:, :] - v[:, :-1, :]) / dy
         for k in range(NZ_l - 1):
-            dz_k = max(dz_levels[k], 0.1)
-            rhs[k] += (w[k + 1] - w[k]) / dz_k
-        rhs *= 2.0
+            rhs[k] += (w[k + 1] - w[k]) / dz_levels[k]
+        rhs *= 2.0 * (dx ** 2)
 
-        # Pre-compute static diagonal (sum of air-neighbor weights)
+        # Pre-compute static z-neighbor air*B products
+        air_B_zp = B_zp[:-1] * air[1:]    # for k → k+1 neighbor
+        air_B_zm = B_zm[1:] * air[:-1]    # for k → k-1 neighbor
+
+        # Pre-compute static diagonal (exact sum of active air-neighbor weights)
         diag = torch.zeros((NZ_l, R, C), dtype=torch.float32, device=dev)
         # x-axis neighbors
-        diag[:, :, 1:-1] += air[:, :, 2:] + air[:, :, :-2]
-        diag[:, :, 0] += air[:, :, 1]
-        diag[:, :, -1] += air[:, :, -2]
+        diag[:, :, :-1] += air[:, :, 1:]
+        diag[:, :, 1:] += air[:, :, :-1]
         # y-axis neighbors
-        py_sum = torch.zeros_like(diag)
-        py_sum[:, 1:-1, :] += air[:, 2:, :] + air[:, :-2, :]
-        py_sum[:, 0, :] += air[:, 1, :]
-        py_sum[:, -1, :] += air[:, -2, :]
-        diag += py_sum
-        del py_sum
-        # z-axis neighbors (weighted by B_bc = dx^2/dz^2)
-        qz_sum = torch.zeros_like(diag)
-        qz_sum[1:-1] += air[2:] + air[:-2]
-        qz_sum[0] += air[1]
-        qz_sum[-1] += air[-2]
-        diag += B_bc * qz_sum
-        del qz_sum
+        diag[:, :-1, :] += air[:, 1:, :]
+        diag[:, 1:, :] += air[:, :-1, :]
+        # z-axis neighbors
+        diag[:-1] += air_B_zp
+        diag[1:] += air_B_zm
         diag = diag.clamp(min=1e-10)
         omega_over_diag = omega / diag
         del diag
 
-        # Pre-compute static z-neighbor air*B_bc products (avoids per-iter temps)
-        air_B_zp = B_bc[:-1] * air[1:]    # for k → k+1 neighbor
-        air_B_zm = B_bc[1:] * air[:-1]    # for k → k-1 neighbor
-
         # Red-Black float masks (element-wise multiply, no scatter)
         solvable = torch.zeros((NZ_l, R, C), dtype=torch.bool, device=dev)
-        solvable[1:-1, 1:-1, 1:-1] = True
+        # Level 0 is solved with a zero-flux ground (it has no lower neighbour).
+        # The top level and lateral ring stay at lambda = 0 as open boundaries.
+        solvable[:-1, 1:-1, 1:-1] = True
         solvable &= ~bld3d
         i_idx = torch.arange(NZ_l, device=dev).view(NZ_l, 1, 1)
         j_idx = torch.arange(R, device=dev).view(1, R, 1)
@@ -944,15 +1007,15 @@ class WindFieldModel:
 
         # Free solver temporaries
         del nb, delta, rhs, omega_over_diag
-        del red_f, black_f, air, B_bc, air_B_zp, air_B_zm
+        del red_f, black_f, B_zp, B_zm, air_B_zp, air_B_zm
 
-        # Velocity correction (Pardyjak & Brown 2003):
-        u[:, :, 1:] += 0.5 * (lam[:, :, 1:] - lam[:, :, :-1]) / dx
-        v[:, 1:, :] -= 0.5 * (lam[:, 1:, :] - lam[:, :-1, :]) / dy
+        # Velocity correction masked strictly to air-to-air faces so solid
+        # walls keep exact zero normal flow without spurious face impulses.
+        u[:, :, 1:] += 0.5 * face_x * (lam[:, :, 1:] - lam[:, :, :-1]) / dx
+        v[:, 1:, :] -= 0.5 * face_y * (lam[:, 1:, :] - lam[:, :-1, :]) / dy
         for k in range(1, NZ_l):
-            dz_k = max(dz_levels[k - 1], 0.1)
-            w[k] += 0.5 * (lam[k] - lam[k - 1]) / dz_k
-        del lam
+            w[k] += 0.5 * face_z[k - 1] * (lam[k] - lam[k - 1]) / dz_levels[k - 1]
+        del lam, air, face_x, face_y, face_z
 
         # Zero inside buildings
         u[bld3d] = 0.0

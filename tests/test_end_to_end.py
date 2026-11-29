@@ -49,17 +49,17 @@ REF = {
 }
 
 
-def _write(path, array, dtype):
+def _write(path, array, dtype, resolution=RES):
     profile = dict(
         driver="GTiff", height=N, width=N, count=1, dtype=dtype,
         crs=rasterio.crs.CRS.from_epsg(EPSG),
-        transform=rasterio.transform.from_origin(ORIGIN_X, ORIGIN_Y, RES, RES),
+        transform=rasterio.transform.from_origin(ORIGIN_X, ORIGIN_Y, resolution, resolution),
     )
     with rasterio.open(path, "w", **profile) as dst:
         dst.write(array.astype(dtype), 1)
 
 
-def _build_scene(base):
+def _build_scene(base, resolution=RES):
     """Deterministic scene: ground plane, four blocks, a row of trees, mixed land cover."""
     dem = np.full((N, N), 600.0, dtype="float32")
 
@@ -76,10 +76,10 @@ def _build_scene(base):
     for r0, c0 in ((20, 20), (20, 70), (70, 20), (70, 70)):
         landcover[r0:r0 + 26, c0:c0 + 26] = 2         # 2 = buildings
 
-    _write(os.path.join(base, "DEM.tif"), dem, "float32")
-    _write(os.path.join(base, "Building_DSM.tif"), dsm, "float32")
-    _write(os.path.join(base, "CDSM.tif"), cdsm, "float32")
-    _write(os.path.join(base, "landcover.tif"), landcover, "int32")
+    _write(os.path.join(base, "DEM.tif"), dem, "float32", resolution)
+    _write(os.path.join(base, "Building_DSM.tif"), dsm, "float32", resolution)
+    _write(os.path.join(base, "CDSM.tif"), cdsm, "float32", resolution)
+    _write(os.path.join(base, "landcover.tif"), landcover, "int32", resolution)
 
 
 def _write_met(path):
@@ -417,3 +417,29 @@ def test_advective_public_path_exports_complete_georeferenced_diagnostics(tmp_pa
         air = source.read(masked=True)
         assert air.min() >= 22
         assert air.max() <= 52
+
+
+def test_wind_field_receives_raster_pixel_size(tmp_path, monkeypatch):
+    """Exercise the public wiring through wind-model initialization on a 2 m raster."""
+    from utherm.wind_field import WindFieldModel
+
+    class WindModelInitialized(Exception):
+        pass
+
+    wind_init = WindFieldModel.__init__
+
+    def check_wind_model(self, *args, **kwargs):
+        wind_init(self, *args, **kwargs)
+        assert self.dx == pytest.approx(2.0)
+        raise WindModelInitialized
+
+    monkeypatch.setattr(WindFieldModel, "__init__", check_wind_model)
+    _build_scene(str(tmp_path), resolution=2.0)
+    _write_peak_met(str(tmp_path / "met.txt"))
+    with pytest.raises(WindModelInitialized):
+        thermal_comfort(
+            base_path=tmp_path, selected_date_str=DATE,
+            own_met_file=str(tmp_path / "met.txt"), trees_filename="CDSM.tif",
+            landcover_filename="landcover.tif", tile_size=256, overlap=20,
+            use_energy_balance=True, use_wind_field=True, z_wind=10.0,
+        )

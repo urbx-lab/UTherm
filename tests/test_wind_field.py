@@ -404,3 +404,157 @@ class TestSpeedClamping:
             model.compute_wind_field_uv(-1.0, 180.0)
         with pytest.raises(ValueError, match="wd_deg"):
             model.compute_wind_field_uv(1.0, float("nan"))
+
+
+# ── Street canyon direction, solid-face Poisson, and scale ───────
+
+class TestCanyonPoissonAndScale:
+
+    def test_canyon_flow_aligns_with_ambient_wind_and_reverses(self, device):
+        """Parallel wind should flow along ambient direction and reverse under 180 deg."""
+        R, C = 40, 40
+        dem = torch.zeros((R, C), device=device)
+        veg = torch.zeros((R, C), device=device)
+        cfg = WindFieldConfig(poisson_iterations=200)
+
+        # E-W canyon: buildings north (rows 10..16) and south (rows 23..29)
+        dsm_ew = torch.zeros((R, C), device=device)
+        dsm_ew[10:17, 8:33] = 15.0
+        dsm_ew[23:30, 8:33] = 15.0
+        m_ew = WindFieldModel(dsm_ew, dem, veg, cfg, device)
+
+        sl_ew = (slice(17, 23), slice(12, 28))
+        ws_w, wd_w = m_ew.compute_wind_field_uv(5.0, 270.0)  # wind from West -> flows East (+u)
+        u_w = -ws_w * torch.sin(torch.deg2rad(wd_w))
+        assert u_w[sl_ew].mean().item() > 0.3
+
+        ws_e, wd_e = m_ew.compute_wind_field_uv(5.0, 90.0)   # wind from East -> flows West (-u)
+        u_e = -ws_e * torch.sin(torch.deg2rad(wd_e))
+        assert u_e[sl_ew].mean().item() < -0.3
+
+        # Perpendicular wind (from North -> flows South) must not invent an E-W jet
+        ws_n, wd_n = m_ew.compute_wind_field_uv(5.0, 0.0)
+        u_n = -ws_n * torch.sin(torch.deg2rad(wd_n))
+        v_n = -ws_n * torch.cos(torch.deg2rad(wd_n))
+        assert abs(u_n[sl_ew].mean().item()) < 0.05
+        assert v_n[sl_ew].mean().item() > 0.05  # street-level return flow toward upwind North wall
+
+        # N-S canyon: buildings west (cols 10..16) and east (cols 23..29)
+        dsm_ns = torch.zeros((R, C), device=device)
+        dsm_ns[8:33, 10:17] = 15.0
+        dsm_ns[8:33, 23:30] = 15.0
+        m_ns = WindFieldModel(dsm_ns, dem, veg, cfg, device)
+
+        sl_ns = (slice(12, 28), slice(17, 23))
+        ws_from_n, wd_from_n = m_ns.compute_wind_field_uv(5.0, 0.0)   # flows South (-v)
+        v_from_n = -ws_from_n * torch.cos(torch.deg2rad(wd_from_n))
+        assert v_from_n[sl_ns].mean().item() < -0.3
+
+        ws_from_s, wd_from_s = m_ns.compute_wind_field_uv(5.0, 180.0) # flows North (+v)
+        v_from_s = -ws_from_s * torch.cos(torch.deg2rad(wd_from_s))
+        assert v_from_s[sl_ns].mean().item() > 0.3
+
+    def test_poisson_zeroes_solid_face_normal_flow_and_divergence(self, device):
+        """Solid-adjacent staggered faces must have zero normal flow and interior div ~ 0."""
+        from utherm.wind_field import NZ, Z_LEVELS
+
+        R, C = 32, 32
+        dsm = torch.zeros((R, C), device=device)
+        dsm[11:21, 11:21] = 15.0
+        # float32 round-off stalls the update near 1.6e-5 on this scene.
+        cfg = WindFieldConfig(poisson_iterations=1000, poisson_tol=5e-5)
+        model = WindFieldModel(dsm, torch.zeros_like(dsm), torch.zeros_like(dsm), cfg, device)
+
+        # Initialize uniform 1.0 m/s everywhere including on solid building faces.
+        u = torch.ones((NZ, R, C), device=device)
+        v = torch.ones((NZ, R, C), device=device)
+        w = torch.ones((NZ, R, C), device=device)
+        u, v, w = model._solve_3d_poisson(u, v, w)
+
+        air = ~model._building_3d
+        solid_fx = ~(air[:, :, 1:] & air[:, :, :-1])
+        solid_fy = ~(air[:, 1:, :] & air[:, :-1, :])
+        solid_fz = ~(air[1:] & air[:-1])
+        assert u[:, :, 1:][solid_fx].abs().max().item() == 0.0
+        assert v[:, 1:, :][solid_fy].abs().max().item() == 0.0
+        assert w[1:][solid_fz].abs().max().item() == 0.0
+
+        # Check exact discrete divergence across uniform and stretched vertical levels.
+        div = torch.zeros_like(u)
+        div[:, :, :-1] += u[:, :, 1:] - u[:, :, :-1]
+        div[:, :-1, :] -= v[:, 1:, :] - v[:, :-1, :]
+        for k in range(NZ - 1):
+            div[k] += (w[k + 1] - w[k]) / (Z_LEVELS[k + 1] - Z_LEVELS[k])
+        interior = torch.zeros((NZ, R, C), dtype=torch.bool, device=device)
+        interior[:-1, 1:-1, 1:-1] = True
+        interior &= air
+        assert w[0].abs().max().item() == 0.0
+        assert model.last_poisson_converged
+        assert div[interior].abs().max().item() < 1e-4
+
+    @pytest.mark.parametrize("scene", ["block", "courtyard", "canyon", "tower"])
+    @pytest.mark.parametrize("scale", [0.5, 1.0])
+    def test_full_wind_field_is_sealed_at_the_ground(self, device, scene, scale, monkeypatch):
+        """No air may cross the ground or vanish in the near-ground layer."""
+        from utherm.wind_field import Z_LEVELS
+
+        dsm = torch.zeros((40, 40), device=device)
+        if scene == "block":
+            dsm[15:25, 14:27] = 15.0
+        elif scene == "courtyard":
+            dsm[10:30, 10:30] = 12.0
+            dsm[15:25, 15:25] = 0.0
+        elif scene == "canyon":
+            dsm[8:16, 8:32] = 18.0
+            dsm[24:32, 8:32] = 18.0
+        else:
+            dsm[16:24, 16:24] = 80.0
+
+        solve = WindFieldModel._solve_3d_poisson
+        fields = []
+
+        def record(self, u, v, w):
+            fields.append([f.clone().cpu().double() for f in (u, v, w)])
+            solved = solve(self, u, v, w)
+            fields.append([f.clone().cpu().double() for f in solved])
+            return solved
+
+        monkeypatch.setattr(WindFieldModel, "_solve_3d_poisson", record)
+        model = WindFieldModel(
+            dsm, torch.zeros_like(dsm), torch.zeros_like(dsm), WindFieldConfig(), device, scale=scale,
+        )
+        speed = model.compute_wind_field(4.0, 300.0)
+        (initial_u, _, initial_w), (u, v, w) = fields
+
+        # The zone parameterisation prescribes vertical flow at z = 0, so this is not vacuous.
+        assert initial_w[0].abs().max().item() > 0.05
+        assert w[0].abs().max().item() == 0.0
+        assert torch.isfinite(speed).all()
+
+        # The lid stays open (lambda = 0), so the projection leaves its tangential flow alone.
+        if scene != "tower":  # the tower pierces the lid
+            torch.testing.assert_close(u[-1], initial_u[-1], rtol=0, atol=0)
+
+        air = ~model._building_3d[0].cpu()[1:-1, 1:-1]
+        dx, dz = 1.0 / scale, Z_LEVELS[1] - Z_LEVELS[0]
+        outflow = (u[0, 1:-1, 2:] - u[0, 1:-1, 1:-1] - v[0, 2:, 1:-1] + v[0, 1:-1, 1:-1]) / dx
+        residual = (outflow + (w[1] - w[0])[1:-1, 1:-1] / dz)[air]
+        assert outflow[air].abs().max().item() > 0.1
+        assert residual.abs().max().item() < 5e-4
+
+    def test_scale_converts_pixel_dimensions_to_metres(self, device):
+        """A 10x10 m building at 1 m vs 2 m resolution should have equal physical L_eff and Lr."""
+        dsm_1m = torch.zeros((40, 40), device=device)
+        dsm_1m[15:25, 15:25] = 15.0
+        dsm_2m = torch.zeros((20, 20), device=device)
+        dsm_2m[7:12, 7:12] = 15.0
+        cfg = WindFieldConfig(poisson_iterations=10)
+        m1 = WindFieldModel(dsm_1m, torch.zeros_like(dsm_1m), torch.zeros_like(dsm_1m), cfg, device, scale=1.0)
+        m2 = WindFieldModel(dsm_2m, torch.zeros_like(dsm_2m), torch.zeros_like(dsm_2m), cfg, device, scale=0.5)
+        m1._compute_building_dimensions(math.radians(270.0))
+        m2._compute_building_dimensions(math.radians(270.0))
+        assert m1._building_list[0]["L_eff"] == pytest.approx(m2._building_list[0]["L_eff"], rel=1e-5)
+        assert m1._building_list[0]["Lr"] == pytest.approx(m2._building_list[0]["Lr"], rel=1e-5)
+
+        with pytest.raises(ValueError, match="scale"):
+            WindFieldModel(dsm_2m, torch.zeros_like(dsm_2m), torch.zeros_like(dsm_2m), cfg, device, scale=0.0)
