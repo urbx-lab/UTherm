@@ -8,7 +8,7 @@ All operations are vectorized PyTorch tensor ops.
 
 import math
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Tuple, Union
 
 import torch
 
@@ -99,11 +99,13 @@ def _validate_canopy_inputs(
     named_tensors: Dict[str, torch.Tensor],
     props: CanopyProperties,
     ta_c: float,
-    ws: float,
+    ws: Union[float, torch.Tensor],
     ea_hpa: float,
     pressure_kpa: float,
 ) -> Tuple[int, int]:
     props.validate()
+    if isinstance(ws, torch.Tensor) and ws.dim() > 0:
+        named_tensors = {**named_tensors, "ws": ws}
     shapes = {name: tuple(value.shape) for name, value in named_tensors.items()}
     if any(len(shape) != 2 for shape in shapes.values()):
         raise ValueError(f"canopy inputs must be two-dimensional: {shapes}")
@@ -117,17 +119,23 @@ def _validate_canopy_inputs(
         raise ValueError("lai_grid cannot contain negative values")
     scalars = {
         "ta_c": ta_c,
-        "ws": ws,
         "ea_hpa": ea_hpa,
         "pressure_kpa": pressure_kpa,
     }
+    if not (isinstance(ws, torch.Tensor) and ws.dim() > 0):
+        scalars["ws"] = ws
     for name, value in scalars.items():
         if not math.isfinite(float(value)):
             raise ValueError(f"{name} must be finite")
+    if isinstance(ws, torch.Tensor) and ws.dim() > 0:
+        if not bool(torch.isfinite(ws).all()):
+            raise ValueError("ws must be finite")
+        if bool((ws < 0.0).any()):
+            raise ValueError("ws must be nonnegative")
+    elif float(ws) < 0.0:
+        raise ValueError("ws must be nonnegative")
     if ta_c <= -273.15:
         raise ValueError("ta_c must be above absolute zero")
-    if ws < 0.0:
-        raise ValueError("ws must be nonnegative")
     if ea_hpa < 0.0:
         raise ValueError("ea_hpa must be nonnegative")
     if pressure_kpa <= 0.0:
@@ -297,7 +305,7 @@ def solve_canopy_eb(
     kdown_above: torch.Tensor,    # Shortwave above canopy (W/m²)
     ldown: torch.Tensor,          # Longwave from sky (W/m²)
     ta_c: float,                   # Air temperature (°C)
-    ws: float,                     # Wind speed (m/s)
+    ws: Union[float, torch.Tensor],  # Wind speed (m/s), scalar or (R, C)
     ea_hpa: float,                 # Vapor pressure (hPa)
     pressure_kpa: float,           # Pressure (kPa; UMEP met convention)
     canopy_mask: torch.Tensor,     # Bool, True where canopy exists
@@ -419,7 +427,7 @@ def solve_canopy_eb_two_leaf(
     kdown_diffuse: torch.Tensor,   # Diffuse irradiance (W/m²)
     ldown: torch.Tensor,           # LW from sky (W/m²)
     ta_c: float,
-    ws: float,
+    ws: Union[float, torch.Tensor],
     ea_hpa: float,
     pressure_kpa: float,
     solar_elev_deg: float,

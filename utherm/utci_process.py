@@ -607,6 +607,10 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
             )
             print(f"[EB] Canyon air temp enabled: z_h={z_h:.1f}m")
 
+        # When WindFieldModel is active, it already converts station-height wind
+        # (z_wind) to pedestrian height (1.5 m), so EB must not reduce it again.
+        eb_z_wind = None if (use_wind_field and Wd is not None) else z_wind
+
         # Pass GPU tensors directly — no CPU transfer needed
         eb_bridge = EBBridge(
             ground_material=ground_mat,
@@ -617,7 +621,7 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
             svfveg=svfveg,
             svfaveg=svfaveg,
             z0=z0,
-            z_wind=z_wind,
+            z_wind=eb_z_wind,
             ewall=ewall,
             material_ids=eb_material_ids,
             material_table=material_table,
@@ -743,7 +747,7 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
         wind_cfg = WindFieldConfig()
         if z_wind is not None:
             wind_cfg.z_wind = z_wind
-        wind_model = WindFieldModel(a, temp2, temp1, wind_cfg, device)
+        wind_model = WindFieldModel(a, temp2, temp1, wind_cfg, device, scale=scale)
         print(f"[Wind] Diagnostic wind field enabled "
               f"({int(wind_model.building_mask.sum().item())} building pixels, "
               f"{int(wind_model.veg_mask.sum().item())} vegetation pixels)")
